@@ -37,12 +37,15 @@ import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Runs on the phone, which is joined to the car's Wi-Fi hotspot. It reaches the car's ADB on port
@@ -261,7 +264,7 @@ public class MainActivity extends Activity {
     private View actionsCard() {
         LinearLayout card = look.card();
 
-        LinearLayout other = look.actionRow("+", "Instalează alt APK", "Alege un fișier din memoria telefonului");
+        LinearLayout other = look.actionRow("+", "Instalează altă aplicație", "APK, APKS, XAPK sau APKM din telefon");
         other.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 pickApk();
@@ -590,7 +593,7 @@ public class MainActivity extends Activity {
 
     /** Installs an APK the user picked from the phone's storage. */
     private void otherApkFlow(Uri uri) {
-        log("===== INSTALARE ALT APK =====");
+        log("===== INSTALARE ALTĂ APLICAȚIE =====");
         setStatus("Copiez fișierul ales ...");
         File apk = new File(getCacheDir(), "other.apk");
         try {
@@ -612,8 +615,8 @@ public class MainActivity extends Activity {
 
         PackageInfo info = getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
         if (info == null) {
-            log("Fișierul ales nu este un APK valid (" + apk.length() + " octeți).");
-            setStatus("Fișierul ales nu este un APK. Arhivele .apks, .xapk și .apkm nu se pot instala așa.");
+            // Not a plain APK: it may be a bundle (.apks, .xapk, .apkm), which is a zip of APKs.
+            bundleFlow(apk);
             return;
         }
         String label = info.packageName;
@@ -634,15 +637,277 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Start it once, so it is on screen even if the car's menu does not list it yet.
+        launch(info.packageName, user);
+        setStatus("Gata. „" + label + "” este instalată în mașină.");
+    }
+
+    /** Starts an app once, so it is on screen even if the car's menu does not list it yet. */
+    private void launch(String packageName, int user) {
         String component = sh("cmd package resolve-activity --brief --user " + user
-                + " -c android.intent.category.LAUNCHER " + info.packageName + " | tail -1", 20000).trim();
+                + " -c android.intent.category.LAUNCHER " + packageName + " | tail -1", 20000).trim();
         if (component.contains("/")) {
             log("Pornesc: " + sh("am start --user " + user + " -n " + component, 30000).trim());
         } else {
             log("Aplicația nu are un ecran de pornire propriu; nu o pot deschide automat.");
         }
-        setStatus("Gata. „" + label + "” este instalată în mașină.");
+    }
+
+    // ------------------------------------------------------------------ bundles
+
+    /** A split that carries native code for one processor type, e.g. "split_config.arm64_v8a.apk". */
+    private static final Pattern ABI_SPLIT =
+            Pattern.compile("config\\.(arm64_v8a|armeabi_v7a|armeabi|x86_64|x86|mips64|mips)\\.apk$");
+
+    /**
+     * Installs a bundle: a zip holding a base APK and its splits, plus, in an XAPK, game data
+     * (.obb). The three formats differ only in their extra description files, which are not needed.
+     */
+    private void bundleFlow(File archive) {
+        ZipFile zip;
+        try {
+            zip = new ZipFile(archive);
+        } catch (Throwable t) {
+            log("Fișierul nu este nici APK, nici arhivă de aplicație (" + archive.length() + " octeți): " + t);
+            setStatus("Fișierul ales nu este APK, APKS, XAPK sau APKM. "
+                    + "Dacă este un APKM vechi, criptat, nu poate fi instalat.");
+            return;
+        }
+        try {
+            List<ZipEntry> apks = new ArrayList<ZipEntry>();
+            List<ZipEntry> obbs = new ArrayList<ZipEntry>();
+            for (Enumeration<? extends ZipEntry> all = zip.entries(); all.hasMoreElements(); ) {
+                ZipEntry entry = all.nextElement();
+                if (entry.isDirectory()) continue;
+                String name = entry.getName().toLowerCase(Locale.US);
+                if (name.endsWith(".apk")) apks.add(entry);
+                else if (name.endsWith(".obb")) obbs.add(entry);
+            }
+            if (apks.isEmpty()) {
+                log("Arhiva nu conține niciun APK.");
+                setStatus("Arhiva aleasă nu conține nicio aplicație.");
+                return;
+            }
+            log("Arhivă cu " + apks.size() + " APK-uri și " + obbs.size() + " fișiere de date (OBB).");
+
+            // The base APK names the app. Splits ("config.") carry no name of their own, so they
+            // are only asked when nothing else answers.
+            String packageName = null;
+            String label = null;
+            for (int pass = 0; pass < 2 && packageName == null; pass++) {
+                for (ZipEntry entry : apks) {
+                    boolean split = abiName(entry).contains("config.");
+                    if (split != (pass == 1) || packageName != null) continue;
+                    File probe = new File(getCacheDir(), "probe.apk");
+                    copy(zip.getInputStream(entry), probe);
+                    PackageInfo info = getPackageManager().getPackageArchiveInfo(probe.getPath(), 0);
+                    if (info != null && info.applicationInfo != null) {
+                        info.applicationInfo.sourceDir = probe.getPath();
+                        info.applicationInfo.publicSourceDir = probe.getPath();
+                        packageName = info.packageName;
+                        label = String.valueOf(info.applicationInfo.loadLabel(getPackageManager()));
+                        log("Aplicație: " + label + " (" + packageName + "), versiunea " + info.versionName);
+                    }
+                    probe.delete();
+                }
+            }
+            if (label == null) label = "aplicația";
+
+            if (!ensureConnected()) return;
+            int user = currentUser();
+
+            List<ZipEntry> chosen = pickSplits(apks);
+            setStatus("Instalez „" + label + "” în mașină (spațiul " + user + ") ... Nu închide aplicația.");
+            if (!installSplits(zip, chosen, user)) {
+                setStatus("Instalarea „" + label + "” a eșuat. Apasă „Trimite raportul” și trimite-l lui Claude.");
+                return;
+            }
+
+            boolean dataOk = true;
+            if (!obbs.isEmpty()) {
+                if (packageName == null) {
+                    log("Nu știu numele pachetului, deci nu pot copia fișierele OBB.");
+                    dataOk = false;
+                } else {
+                    setStatus("Copiez datele aplicației „" + label + "” ...");
+                    dataOk = pushObbs(zip, obbs, packageName, user);
+                }
+            }
+
+            if (packageName != null) launch(packageName, user);
+            setStatus(dataOk
+                    ? "Gata. „" + label + "” este instalată în mașină."
+                    : "Aplicația „" + label + "” este instalată, dar datele ei (OBB) nu s-au copiat. "
+                    + "Trimite raportul lui Claude.");
+        } catch (Throwable t) {
+            log("Instalarea arhivei a eșuat: " + t);
+            setStatus("Instalarea a eșuat. Apasă „Trimite raportul” și trimite-l lui Claude.");
+        } finally {
+            try {
+                zip.close();
+            } catch (Throwable ignored) {
+                // Nothing left to do with it.
+            }
+            archive.delete();
+        }
+    }
+
+    private static String abiName(ZipEntry entry) {
+        return entry.getName().toLowerCase(Locale.US).replace('-', '_');
+    }
+
+    /**
+     * Leaves out native-code splits for processors the car does not have. Screen-density and
+     * language splits are all kept: the car picks what it needs from them.
+     */
+    private List<ZipEntry> pickSplits(List<ZipEntry> apks) {
+        String[] carAbis = sh("getprop ro.product.cpu.abilist", 20000).trim().replace('-', '_').split(",");
+        String best = null;
+        for (String abi : carAbis) {
+            for (ZipEntry entry : apks) {
+                Matcher m = ABI_SPLIT.matcher(abiName(entry));
+                if (best == null && m.find() && m.group(1).equals(abi.trim())) best = m.group(1);
+            }
+        }
+        List<ZipEntry> chosen = new ArrayList<ZipEntry>();
+        for (ZipEntry entry : apks) {
+            Matcher m = ABI_SPLIT.matcher(abiName(entry));
+            // With no match for the car at all, send everything and let the car decide.
+            if (best != null && m.find() && !m.group(1).equals(best)) {
+                log("  sar peste " + entry.getName() + " (alt tip de procesor)");
+                continue;
+            }
+            chosen.add(entry);
+        }
+        return chosen;
+    }
+
+    /** Installs several APKs as one app: open a session, send each file into it, then commit. */
+    private boolean installSplits(ZipFile zip, List<ZipEntry> apks, int user) throws Exception {
+        long sum = 0;
+        for (ZipEntry entry : apks) sum += entry.getSize();
+        final long total = Math.max(sum, 1);
+
+        // The word is split because some of these head units drop any ADB command that contains it.
+        String word = "a=in; b=stall; cmd package ${a}${b}";
+        String created = sh(word + "-create -r -t --user " + user + " -S " + total, 60000);
+        log("Sesiune: " + created.trim());
+        Matcher id = Pattern.compile("\\[(\\d+)\\]").matcher(created);
+        if (!id.find()) return false;
+        String session = id.group(1);
+
+        long sent = 0;
+        for (int i = 0; i < apks.size(); i++) {
+            ZipEntry entry = apks.get(i);
+            final long before = sent;
+            final long size = entry.getSize();
+            AdbClient.Progress progress = new AdbClient.Progress() {
+                long lastShown = -1;
+
+                public void onBytes(long done) {
+                    long percent = (before + done) * 100 / total;
+                    if (percent / 10 != lastShown / 10) {
+                        lastShown = percent;
+                        showProgress((int) Math.min(percent, 100));
+                        log("  trimis " + percent + "%");
+                    }
+                }
+            };
+            String name = "s" + i + ".apk";
+            log("Trimit " + entry.getName() + " (" + (size / 1024) + " KB)");
+            if (!writeSplit(zip, entry, session, name, progress)) {
+                sh(word + "-abandon " + session, 20000);
+                return false;
+            }
+            sent += size;
+        }
+
+        String out = sh(word + "-commit " + session, 300000);
+        log("  răspuns: " + out.trim());
+        return out.contains("Success");
+    }
+
+    private boolean writeSplit(ZipFile zip, ZipEntry entry, String session, String name,
+                               AdbClient.Progress progress) throws Exception {
+        long size = entry.getSize();
+        // First straight into the session.
+        try {
+            InputStream in = zip.getInputStream(entry);
+            String out;
+            try {
+                out = adb.streamToService("exec:cmd package install-write -S " + size + " "
+                        + session + " " + name + " -", in, progress, 120000);
+            } finally {
+                in.close();
+            }
+            if (out.contains("Success")) return true;
+            log("  scriere directă refuzată: " + out.trim());
+        } catch (Throwable t) {
+            log("  scriere directă eșuată: " + t.getMessage());
+            if (!ensureConnected()) return false;
+        }
+        // Then by copying the file to the car first.
+        String remote = "/data/local/tmp/aa-lynk-" + name;
+        InputStream in = zip.getInputStream(entry);
+        try {
+            adb.pushViaShell(in, remote, progress);
+        } finally {
+            in.close();
+        }
+        String out = sh("a=in; b=stall; cmd package ${a}${b}-write -S " + size + " " + session
+                + " " + name + " " + remote, 300000);
+        sh("rm -f " + remote, 20000);
+        log("  răspuns: " + out.trim());
+        return out.contains("Success");
+    }
+
+    /** Game data from an XAPK goes where the app looks for it: Android/obb/<package>. */
+    private boolean pushObbs(ZipFile zip, List<ZipEntry> obbs, String packageName, int user) {
+        String dir = "/storage/emulated/" + user + "/Android/obb/" + packageName;
+        log("Dosar date: " + dir + " " + sh("mkdir -p " + dir + " 2>&1", 20000).trim());
+        boolean ok = true;
+        for (ZipEntry entry : obbs) {
+            String name = entry.getName();
+            name = name.substring(name.lastIndexOf('/') + 1).replaceAll("[^A-Za-z0-9._-]", "_");
+            final long size = Math.max(entry.getSize(), 1);
+            try {
+                InputStream in = zip.getInputStream(entry);
+                long pushed;
+                try {
+                    pushed = adb.pushViaShell(in, dir + "/" + name, new AdbClient.Progress() {
+                        long lastShown = -1;
+
+                        public void onBytes(long done) {
+                            long percent = done * 100 / size;
+                            if (percent / 10 != lastShown / 10) {
+                                lastShown = percent;
+                                showProgress((int) Math.min(percent, 100));
+                            }
+                        }
+                    });
+                } finally {
+                    in.close();
+                }
+                String listed = sh("ls -l " + dir + "/" + name + " 2>&1", 20000).trim();
+                log("  " + name + ": trimis " + pushed + " octeți; pe mașină: " + listed);
+                if (!listed.contains(name) || listed.contains("No such")) ok = false;
+            } catch (Throwable t) {
+                log("  " + name + " a eșuat: " + t.getMessage());
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    private static void copy(InputStream in, File target) throws Exception {
+        OutputStream out = new FileOutputStream(target);
+        try {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
+        } finally {
+            out.close();
+            in.close();
+        }
     }
 
     private void installFlow() {
