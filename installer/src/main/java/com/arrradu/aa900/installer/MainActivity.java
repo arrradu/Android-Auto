@@ -853,8 +853,9 @@ public class MainActivity extends Activity {
         } finally {
             in.close();
         }
-        String out = sh("a=in; b=stall; cmd package ${a}${b}-write -S " + size + " " + session
-                + " " + name + " " + remote, 300000);
+        // Piped in by the shell: the package manager itself may not read files in that folder.
+        String out = sh("a=in; b=stall; cat " + remote + " | cmd package ${a}${b}-write -S " + size
+                + " " + session + " " + name + " -", 300000);
         sh("rm -f " + remote, 20000);
         log("  răspuns: " + out.trim());
         return out.contains("Success");

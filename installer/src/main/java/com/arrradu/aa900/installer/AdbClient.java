@@ -510,16 +510,26 @@ public class AdbClient {
         byte[] buf = new byte[chunkMax];
         long total = 0;
         int n;
-        while ((n = src.read(buf)) > 0) {
-            streamWrite(local, remote, buf, n);   // 每次写入等传输层 OKAY（这条通道已验证可靠）
+        // What the service says while it is still being fed. A service that has read all it asked
+        // for (e.g. "install-write -S <size>") answers and closes at once, before the last write is
+        // acknowledged; that is an ending, not a failure, and its answer must not be lost.
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        boolean open = true;
+        while (open && (n = src.read(buf)) > 0) {
+            open = streamWrite(local, remote, buf, n, out);
             total += n;
             bytesCb += n;
             if (p != null) p.onBytes(total);
         }
-        streamWrite(local, remote, null, 0);      // 关 stdin（EOF）
+        if (open) open = streamWrite(local, remote, null, 0, out);      // EOF
+        if (!open) {
+            try {
+                send(A_CLSE, local, remote, null);
+            } catch (IOException ignored) {
+            }
+            return out.toString("UTF-8");
+        }
 
-        // 收尾：只要有数据就继续收；空转超过 idle 就收工（车机不发 CLSE 也不当失败）
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
         int old;
         try {
             old = sock.getSoTimeout();
@@ -746,12 +756,19 @@ public class AdbClient {
         }
     }
 
-    private void streamWrite(int local, int remote, byte[] data, int len) throws IOException {
+    /** Sends one chunk; false means the service closed the stream. Its output is kept in out. */
+    private boolean streamWrite(int local, int remote, byte[] data, int len, ByteArrayOutputStream out)
+            throws IOException {
         send(A_WRTE, local, remote, data, len);
         while (true) {
             Msg m = read();
-            if (m.cmd == A_OKAY && m.arg1 == local) return;
-            if (m.cmd == A_CLSE) throw new IOException("shell 传输中断（车机关闭了通道）");
+            if (m.cmd == A_OKAY && m.arg1 == local) return true;
+            if (m.cmd == A_WRTE && m.arg1 == local) {
+                if (m.data != null) out.write(m.data);
+                send(A_OKAY, local, m.arg0, null);
+            } else if (m.cmd == A_CLSE && m.arg1 == local) {
+                return false;
+            }
         }
     }
 
