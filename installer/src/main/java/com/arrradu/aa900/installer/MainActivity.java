@@ -94,6 +94,28 @@ public class MainActivity extends Activity {
             "logcat -d -t 40000 --pid=$(pidof " + CAR_PACKAGE + ") | tail -5000",
     };
 
+    /**
+     * Read-only questions about the head-up display: which apps and services deal with it, which
+     * screens the car has, and who listens for navigation data.
+     */
+    private static final String[] HUD_PROBE_COMMANDS = {
+            "pm list packages -f | grep -i -E 'hud|cluster|navi|amap|autonavi|map|waze|yandex|subver|ecarx|dim'",
+            "service list | grep -i -E 'hud|cluster|navi|ecarx|dim|flyme'",
+            "dumpsys display | grep -E 'mDisplayId=|mName=|uniqueId|DisplayDeviceInfo' | head -60",
+            "dumpsys SurfaceFlinger --display-id",
+            "getprop | grep -i -E 'hud|cluster'",
+            "for t in global system secure; do settings list $t | grep -i -E 'hud|cluster|navi'; done",
+            // Who is registered, right now, for the broadcasts a Chinese navigation app sends.
+            "dumpsys activity broadcasts | grep -i -B3 -A8 -E 'AUTONAVI|NAVI_INFO|hud' | head -300",
+            "dumpsys package | grep -i -B2 -A6 -E 'AUTONAVI_STANDARD|navi.*hud|hud.*navi' | head -200",
+            "dumpsys package ru.subver55.hudsettings | head -220",
+            "dumpsys activity services | grep -i -B2 -A12 -E 'hud|cluster' | head -300",
+            "logcat -d -t 30000 | grep -i -E 'hud|cluster|navi' | tail -400",
+    };
+
+    /** The broadcast protocol of AMap Auto, which the instruments of many Chinese cars listen to. */
+    private static final String AMAP_SEND = "am broadcast --user all -a AUTONAVI_STANDARD_BROADCAST_SEND";
+
     private static final int MAX_LOG_CHARS = 2_000_000;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -283,6 +305,24 @@ public class MainActivity extends Activity {
         card.addView(diagnostic);
         card.addView(look.divider());
 
+        LinearLayout hudProbe = look.actionRow("H", "Sondă HUD", "Citește cum primește HUD-ul navigația");
+        onJob(hudProbe, new Runnable() {
+            public void run() {
+                hudProbeFlow();
+            }
+        });
+        card.addView(hudProbe);
+        card.addView(look.divider());
+
+        LinearLayout hudTest = look.actionRow("\u21B0", "Test săgeată pe HUD", "Trimite 30 de secunde o săgeată de probă");
+        onJob(hudTest, new Runnable() {
+            public void run() {
+                hudTestFlow();
+            }
+        });
+        card.addView(hudTest);
+        card.addView(look.divider());
+
         LinearLayout share = look.actionRow("\u2197", "Trimite raportul", "Către Claude sau altă aplicație");
         share.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
@@ -415,7 +455,8 @@ public class MainActivity extends Activity {
     /** Reads the outcome off the last thing the job told the user. */
     private static Ui.Mood moodFor(String status) {
         if (status.startsWith("Gata") || status.startsWith("Diagnostic gata")
-                || status.startsWith("Comandă rulată")) {
+                || status.startsWith("Comandă rulată") || status.startsWith("Sondă HUD gata")
+                || status.startsWith("Test HUD trimis")) {
             return Ui.Mood.OK;
         }
         return Ui.Mood.PROBLEM;
@@ -1039,6 +1080,44 @@ public class MainActivity extends Activity {
             log("$ " + command + "\n" + sh(command, 60000));
         }
         setStatus("Diagnostic gata. Apasă „Trimite raportul” ca să îl trimiți lui Claude.");
+    }
+
+    private void hudProbeFlow() {
+        log("===== SONDĂ HUD =====");
+        if (!ensureConnected()) return;
+        setStatus("Citesc cum primește HUD-ul navigația ...");
+        for (String command : HUD_PROBE_COMMANDS) {
+            log("$ " + command + "\n" + sh(command, 90000));
+        }
+        setStatus("Sondă HUD gata. Apasă „Trimite raportul” ca să o trimiți lui Claude.");
+    }
+
+    /**
+     * Pretends, for half a minute, to be the car's own navigation announcing a left turn in 300 m.
+     * If the HUD draws it, the HUD takes its directions from this broadcast and any app can feed it.
+     */
+    private void hudTestFlow() {
+        log("===== TEST HUD =====");
+        if (!ensureConnected()) return;
+        setStatus("Trimit o săgeată de probă. Uită-te la HUD și la ecranul din fața volanului.");
+        log("pornire: " + sh(AMAP_SEND + " --ei KEY_TYPE 10019 --ei EXTRA_STATE 8", 20000).trim());
+        String guide = AMAP_SEND + " --ei KEY_TYPE 10001 --ei TYPE 0 --ei ICON 2"
+                + " --ei SEG_REMAIN_DIS 300 --ei ROUTE_REMAIN_DIS 5000 --ei ROUTE_REMAIN_TIME 600"
+                + " --ei ROUTE_ALL_DIS 9000 --ei ROUTE_ALL_TIME 900 --ei CUR_SPEED 0 --ei LIMITED_SPEED 60"
+                + " --es CUR_ROAD_NAME Test --es NEXT_ROAD_NAME Claude";
+        for (int i = 0; i < 12; i++) {
+            String out = sh(guide, 20000).trim();
+            if (i == 0) log("indicație: " + out);
+            showProgress((i + 1) * 100 / 12);
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        log("oprire: " + sh(AMAP_SEND + " --ei KEY_TYPE 10019 --ei EXTRA_STATE 9", 20000).trim());
+        log("după test:\n" + sh("logcat -d -t 4000 | grep -i -E 'hud|cluster|navi|AUTONAVI' | tail -120", 60000));
+        setStatus("Test HUD trimis. Spune-i lui Claude dacă a apărut o săgeată și trimite raportul.");
     }
 
     private void commandFlow(String command) {
