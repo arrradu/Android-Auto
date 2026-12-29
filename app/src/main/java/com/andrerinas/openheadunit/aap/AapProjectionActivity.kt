@@ -2520,7 +2520,12 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         AppLog.i("SurfaceCallback: onSurfaceDestroyed. Surface: $surface")
         isSurfaceSet = false
         val nowMs = SystemClock.elapsedRealtime()
-        if (VideoFocusReleasePolicy.shouldReleaseOnSurfaceLost(
+        // A head-up display fed by HudVideoTap needs the stream to keep coming while this window
+        // is covered, so the phone is not told that the projection gave up its picture.
+        val hudHoldsFocus = com.andrerinas.openheadunit.hud.HudVideoTap.active && commManager.isConnected
+        if (hudHoldsFocus) {
+            AppLog.i("AapProjectionActivity: the surface went away, holding video focus for the head-up display")
+        } else if (VideoFocusReleasePolicy.shouldReleaseOnSurfaceLost(
                 coverFollowsTouch = VideoFocusReleasePolicy.coverFollowsTouch(lastProjectionTouchMs, nowMs),
                 sessionConnected = commManager.isConnected,
                 activityEnding = isFinishing || isChangingConfigurations,

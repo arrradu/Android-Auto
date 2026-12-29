@@ -57,6 +57,12 @@
         android:name="${applicationId}.permission.NAVIGATION_UPDATE"
         android:protectionLevel="signature" />
 
+    <!-- Held only by apps signed with this app's key: lets one of them receive the phone's picture
+         for a head-up display. See docs/hud-video.md. -->
+    <permission
+        android:name="${applicationId}.permission.HUD_VIDEO"
+        android:protectionLevel="signature" />
+
     <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -273,6 +279,14 @@
             <!-- MediaButtonReceiver looks for a Service with this intent-filter -->
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".hud.HudVideoService"
+            android:exported="true"
+            android:permission="${applicationId}.permission.HUD_VIDEO">
+            <intent-filter>
+                <action android:name="${applicationId}.HUD_VIDEO" />
             </intent-filter>
         </service>
         <service android:name=".location.GpsLocationService" />

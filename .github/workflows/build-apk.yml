@@ -50,11 +50,13 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :app:assembleGithubDebug :installer:assembleDebug --stacktrace
 
-      # The installer looks for the car app by the exact name AA-Lynk-<number>.apk.
+      # The installer looks for the car app by the exact name AA-Lynk-<number>.apk. While the
+      # head-up display output is being tried out, the car app is published under another name,
+      # so that the installer's button keeps installing the last proven build.
       - name: Name the APKs
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/github/debug/*.apk "out/AA-Lynk-${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/github/debug/*.apk "out/AA-Lynk-HUD-${{ github.run_number }}.apk"
           cp installer/build/outputs/apk/debug/*.apk "out/AA-Lynk-Installer-${{ github.run_number }}.apk"
           ls -la out
 

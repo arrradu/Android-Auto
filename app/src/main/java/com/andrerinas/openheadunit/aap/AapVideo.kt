@@ -292,7 +292,7 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
         return when (val action = decision.action) {
             is VideoFragmentAssembler.Action.DecodeWhole -> {
                 messageBuffer.clear()
-                videoDecoder.decode(buf, action.payloadOffset, len - action.payloadOffset, settings.forceSoftwareDecoding, announcedCodec)
+                emit(buf, action.payloadOffset, len - action.payloadOffset, settings.forceSoftwareDecoding, announcedCodec)
                 true
             }
 
@@ -358,9 +358,9 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
                         legacyAssembledBuffer = ByteArray(assembledSize + 1024)
                     }
                     messageBuffer.get(legacyAssembledBuffer!!, 0, assembledSize)
-                    videoDecoder.decode(legacyAssembledBuffer!!, 0, assembledSize, settings.forceSoftwareDecoding, announcedCodec)
+                    emit(legacyAssembledBuffer!!, 0, assembledSize, settings.forceSoftwareDecoding, announcedCodec)
                 } else {
-                    videoDecoder.decode(messageBuffer.array(), 0, assembledSize, settings.forceSoftwareDecoding, announcedCodec)
+                    emit(messageBuffer.array(), 0, assembledSize, settings.forceSoftwareDecoding, announcedCodec)
                 }
 
                 messageBuffer.clear()
@@ -381,7 +381,14 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
         }
     }
 
+    /** One whole access unit: to the decoder, and to the head-up display's tap when one is attached. */
+    private fun emit(buffer: ByteArray, offset: Int, size: Int, forceSoftware: Boolean, codec: VideoDecoder.CodecType) {
+        com.andrerinas.openheadunit.hud.HudVideoTap.onAccessUnit(buffer, offset, size, codec)
+        videoDecoder.decode(buffer, offset, size, forceSoftware, codec)
+    }
+
     fun release() {
+        com.andrerinas.openheadunit.hud.HudVideoTap.onSessionReset()
         // Decoding is synchronous here, so there is nothing to drain - but the fragment run has to
         // be closed, or a session that ends mid-frame leaves the next one's first fragments looking
         // like a truncation.
